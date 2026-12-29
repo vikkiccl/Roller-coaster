@@ -1,0 +1,789 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Thrill Line</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #7ec8f0; overflow: hidden; font-family: system-ui, "Segoe UI", sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------- constants
+const G = 900, BOOST = 420, BRAKEA = 700, VCAP = 900, CRASH_VN = 480, VREV = 500;
+const STEP = 1 / 120, CAR_GAP = 48, NCARS = 3, LOOK = 600, KMH = 1 / 5;
+const SAVE_KEY = 'thrillline.save';
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const wrapA = a => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
+
+// ---------------------------------------------------------------- levels
+// pieces: flat len | hill w h | ramp dx dy | loop r | jump kickDx kickDy gapW gapDy landDx landDy | station
+const LEVELS = [
+  { name: 'First Ride', spec: [['flat', 500], ['hill', 600, 90], ['flat', 450], ['ramp', 500, -180], ['flat', 550], ['hill', 520, 70], ['flat', 450], ['hill', 700, 120], ['flat', 400], ['station']] },
+  { name: 'Mind the Gap', spec: [['flat', 650], ['jump', 240, 30, 160, -20, 460, 60], ['flat', 500], ['hill', 600, 90], ['flat', 500], ['jump', 240, 30, 220, -20, 480, 60], ['flat', 500], ['ramp', 500, -200], ['flat', 600], ['jump', 260, 36, 300, -20, 520, 70], ['flat', 450], ['station']] },
+  { name: 'Loop School', spec: [['flat', 650], ['loop', 80], ['flat', 500], ['hill', 560, 80], ['flat', 550], ['loop', 90], ['flat', 450], ['ramp', 500, -160], ['flat', 450], ['loop', 100], ['flat', 500], ['station']] },
+  { name: 'Camelbacks', spec: [['flat', 450], ['hill', 520, 90], ['flat', 300], ['hill', 520, 100], ['flat', 300], ['hill', 600, 120], ['flat', 400], ['ramp', 600, -260], ['flat', 550], ['hill', 480, 60], ['flat', 320], ['hill', 480, 70], ['flat', 400], ['ramp', 600, 200], ['flat', 400], ['station']] },
+  { name: 'Leap and Loop', spec: [['flat', 600], ['loop', 85], ['flat', 450], ['jump', 240, 30, 220, -20, 480, 60], ['flat', 450], ['hill', 560, 100], ['flat', 550], ['jump', 260, 36, 280, -20, 520, 70], ['flat', 550], ['loop', 95], ['flat', 450], ['ramp', 600, 180], ['flat', 450], ['station']] },
+  { name: 'The Plunge', spec: [['flat', 450], ['ramp', 600, 220], ['flat', 500], ['ramp', 700, -420], ['flat', 500], ['loop', 120], ['flat', 500], ['hill', 640, 130], ['flat', 500], ['jump', 260, 36, 300, -20, 520, 70], ['flat', 500], ['hill', 500, 70], ['flat', 400], ['station']] },
+  { name: 'Switchyard', spec: [['flat', 650], ['jump', 240, 30, 160, -20, 460, 60], ['flat', 420], ['jump', 240, 30, 240, -20, 480, 60], ['flat', 450], ['hill', 500, 90], ['flat', 340], ['hill', 500, 90], ['flat', 520], ['loop', 85], ['flat', 420], ['loop', 85], ['flat', 450], ['ramp', 560, -240], ['flat', 560], ['hill', 520, 80], ['flat', 400], ['station']] },
+  { name: 'Grand Finale', spec: [['flat', 500], ['ramp', 600, 240], ['flat', 500], ['ramp', 760, -460], ['flat', 480], ['loop', 125], ['flat', 450], ['jump', 260, 36, 320, -20, 540, 70], ['flat', 500], ['hill', 620, 130], ['flat', 360], ['hill', 520, 90], ['flat', 520], ['loop', 95], ['flat', 420], ['jump', 240, 30, 240, -20, 480, 60], ['flat', 450], ['ramp', 500, -200], ['flat', 600], ['hill', 500, 70], ['flat', 400], ['station']] },
+];
+const STATION_LEN = 620;
+
+// ---- levels 9..100 are generated from the level number (same number -> same ride, every time)
+function rng32(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const ADJ = ['Copper', 'Wild', 'Silver', 'Thunder', 'Rusty', 'Golden', 'Midnight', 'Crimson', 'Dizzy', 'Howling'];
+const NOUN = ['Canyon', 'Comet', 'Serpent', 'Express', 'Twister', 'Ridge', 'Falcon', 'Rapids', 'Cyclone', 'Summit', 'Bandit'];
+const RETRY = { 18:1,23:1,26:2,33:2,34:1,47:1,48:1,57:2,58:1,61:1,62:2,63:1,68:3,70:2,72:1,76:1,77:3,78:1,82:1,84:1,85:1,88:1,92:1,93:1,97:2,100:1 };      // level -> generator attempt confirmed rideable by the headless test driver
+function genLevel(n, attempt) {
+  const R = rng32(n * 7919 + attempt * 104729), d = (n - 9) / 91;
+  const rr_ = (a, b) => a + (b - a) * R(), ri = (a, b) => Math.round(rr_(a, b));
+  const spec = [], count = 6 + Math.round(d * 8) + ri(0, 2);
+  let y = 0, post = 600, last = '', last2 = '';
+  const put = (pre, pieces, after, dy) => {
+    spec.push(['flat', Math.round(Math.max(pre, post) + R() * 120 * (1 - d * 0.5))]);
+    for (const q of pieces) spec.push(q);
+    post = after; y += dy;
+  };
+  for (let k = 0; k < count; k++) {
+    const w = { hill: 3, dip: 1.5, drop: y < -650 ? 0.3 : 1.6, loop: 2.2, jump: 2.6, climb: y > 350 ? 0 : y < -250 ? 3 : 0.5, camel: 1 };
+    if (last === last2 && w[last]) w[last] = 0;
+    let tot = 0; for (const t in w) tot += w[t];
+    let pick = R() * tot, type = 'hill';
+    for (const t in w) { pick -= w[t]; if (pick <= 0) { type = t; break; } }
+    const hill = () => { const hw = ri(480, 700); return ['hill', hw, Math.round(Math.min(hw * 0.2, 60 + d * 60 + R() * 40))]; };
+    if (type === 'hill') put(340, [hill()], 340, 0);
+    else if (type === 'camel') put(340, [hill(), ['flat', 300], hill()], 340, 0);
+    else if (type === 'dip') put(360, [['hill', ri(520, 660), -ri(50, 90 + d * 30)]], 340, 0);
+    else if (type === 'drop') { const dy = ri(150, 230) + Math.round(d * 220), dx = Math.max(ri(500, 620), Math.round(dy / 0.58)); put(470, [['ramp', dx, -dy]], 520, -dy); }
+    else if (type === 'climb') { const dy = ri(150, 240); put(450, [['ramp', 600, dy]], 500, dy); }
+    else if (type === 'loop') { const r = Math.round(80 + d * 35 + R() * 12); put(520 + (r - 80) * 4, [['loop', r]], 420, 0); }
+    else { const gw = Math.min(330, Math.round(160 + d * 120 + R() * 50)), big = gw > 250;
+      put(480 + (gw - 160) * 1.3, [['jump', big ? 260 : 240, big ? 36 : 30, gw, -20, Math.round(460 + gw * 0.25), big ? 70 : 60]], 440, (big ? -54 : -50)); }
+    last2 = last; last = type;
+  }
+  spec.push(['flat', Math.max(420, post)], ['station']);
+  return { name: ADJ[(n - 9) % ADJ.length] + ' ' + NOUN[(n - 9) % NOUN.length], spec };
+}
+for (let n = 9; n <= 100; n++) LEVELS.push(genLevel(n, RETRY[n] || 0));
+
+// ---------------------------------------------------------------- track
+function buildTrack(def) {
+  const pts = [{ x: 0, y: 0 }], gap = [], isLoop = [false], pieces = [];
+  let x = 0, y = 0, loopNow = false;
+  const add = (nx, ny) => { x = nx; y = ny; pts.push({ x, y }); isLoop.push(loopNow); gap.push(false); };
+  for (const p of def.spec) {
+    const i0 = pts.length - 1, x0 = x, y0 = y;
+    let n;
+    switch (p[0]) {
+      case 'flat': case 'station': {
+        const len = p[0] === 'station' ? STATION_LEN : p[1];
+        n = Math.ceil(len / 8); for (let k = 1; k <= n; k++) add(x0 + len * k / n, y0); break;
+      }
+      case 'ramp':
+        n = Math.ceil(p[1] / 8);
+        for (let k = 1; k <= n; k++) { const t = k / n; add(x0 + p[1] * t, y0 + p[2] * (1 - Math.cos(Math.PI * t)) / 2); } break;
+      case 'hill':
+        n = Math.ceil(p[1] / 8);
+        for (let k = 1; k <= n; k++) { const t = k / n; add(x0 + p[1] * t, y0 + p[2] * (1 - Math.cos(2 * Math.PI * t)) / 2); } break;
+      case 'loop': {
+        const r = p[1], drift = 56;
+        n = Math.ceil(2 * Math.PI * r / 8); loopNow = true;
+        for (let k = 1; k <= n; k++) { const a = 2 * Math.PI * k / n; add(x0 + r * Math.sin(a) + drift * k / n, k === n ? y0 : y0 + r - r * Math.cos(a)); }
+        loopNow = false; break;
+      }
+      case 'jump': {
+        const [, kdx, kdy, gw, gdy, ldx, ldy] = p;
+        n = Math.ceil(kdx / 8);
+        for (let k = 1; k <= n; k++) { const t = k / n; add(x0 + kdx * t, y0 + kdy * (1 - Math.cos(Math.PI * t / 2))); }
+        add(x + gw, y + gdy); gap[gap.length - 1] = true;
+        const xs = x, ys = y; n = Math.ceil(ldx / 8);
+        for (let k = 1; k <= n; k++) { const t = k / n; add(xs + ldx * t, ys - ldy * Math.sin(Math.PI * t / 2)); }
+        break;
+      }
+    }
+    pieces.push({ type: p[0], i0, i1: pts.length - 1 });
+  }
+  const n = pts.length, len = [], cum = [0], sang = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dx = pts[i + 1].x - pts[i].x, dy = pts[i + 1].y - pts[i].y;
+    len.push(Math.hypot(dx, dy)); cum.push(cum[i] + len[i]); sang.push(Math.atan2(dy, dx));
+  }
+  const pang = [], kap = [];
+  for (let i = 0; i < n; i++) {
+    const hasA = i > 0 && !gap[i - 1], hasB = i < n - 1 && !gap[i];
+    if (hasA && hasB) {
+      const d = wrapA(sang[i] - sang[i - 1]);
+      pang.push(sang[i - 1] + d / 2); kap.push(d / ((len[i - 1] + len[i]) / 2));
+    } else { pang.push(hasA ? sang[i - 1] : sang[Math.min(i, n - 2)]); kap.push(0); }
+  }
+  let minY = Infinity, maxY = -Infinity;
+  for (const q of pts) { minY = Math.min(minY, q.y); maxY = Math.max(maxY, q.y); }
+  const T = { name: def.name, pts, n, len, cum, sang, pang, kap, gap, isLoop, pieces, total: cum[n - 1], minY, maxY, zones: [], coins: [] };
+  T.groundY = minY - 150;
+  T.stationS = cum[pieces[pieces.length - 1].i0];
+
+  // speed windows, found by test-riding every obstacle at a range of entry speeds
+  const LABEL = { hill: 'HILL', ramp: 'DROP', loop: 'LOOP', jump: 'JUMP' };
+  pieces.forEach((pc, pi) => {
+    if (!LABEL[pc.type]) return;
+    if (pc.type === 'ramp' && pts[pc.i1].y > pts[pc.i0].y) return;      // climbs need no warning
+    const s0 = cum[pc.i0], s1 = cum[pc.i1], sB = Math.min(s1 + 80, T.total - 1);
+    const ok = [], speeds = [];
+    for (let v = 100; v <= 900; v += 20) { speeds.push(v); ok.push(testRide(T, pc.i0, v, sB) !== null); }
+    let best = [-1, -2], a = -1;
+    for (let k = 0; k <= ok.length; k++) {
+      if (ok[k] && a < 0) a = k;
+      if (!ok[k] && a >= 0) { if (k - 1 - a > best[1] - best[0]) best = [a, k - 1]; a = -1; }
+    }
+    let lo = 0, hi = Infinity;
+    if (best[0] >= 0) {
+      if (best[0] > 0 && pc.type !== 'hill') lo = speeds[best[0]] * 1.06 + 12;   // hills can be climbed under power
+      if (best[1] < ok.length - 1) hi = speeds[best[1]] * 0.93 - 12;
+      if (lo > hi) lo = hi = (speeds[best[0]] + speeds[best[1]]) / 2;
+    }
+    const z = { type: pc.type, label: LABEL[pc.type], s0, s1, lo, hi, pi };
+    T.zones.push(z);
+    // coins
+    if (pc.type === 'jump') {
+      const mid = lo + (Math.min(hi, 880) - lo) * 0.45, path = testRide(T, pc.i0, mid, sB) || [];
+      for (let k = 1; k <= 4; k++) { const q = path[Math.floor(path.length * k / 5)]; if (q) T.coins.push({ x: q.x, y: q.y + 18 }); }
+    } else if (pc.type === 'loop') {
+      for (let k = 1; k <= 6; k++) coinOnTrack(T, Math.round(pc.i0 + (pc.i1 - pc.i0) * k / 7), 44);
+    } else if (pc.type === 'hill') {
+      for (let k = -1; k <= 1; k++) coinOnTrack(T, Math.round((pc.i0 + pc.i1) / 2) + k * 7, 46);
+    } else {
+      for (let k = 1; k <= 4; k++) coinOnTrack(T, Math.round(pc.i0 + (pc.i1 - pc.i0) * k / 5), 46);
+    }
+  });
+  pieces.forEach((pc, pi) => {
+    if (pc.type === 'flat' && pi > 0 && pi % 4 === 2)
+      for (let k = -1; k <= 1; k++) coinOnTrack(T, Math.round((pc.i0 + pc.i1) / 2) + k * 7, 46);
+  });
+  return T;
+}
+
+function coinOnTrack(T, i, h) {
+  const a = T.pang[i];
+  T.coins.push({ x: T.pts[i].x - Math.sin(a) * h, y: T.pts[i].y + Math.cos(a) * h });
+}
+
+// coast through an obstacle; returns the airborne path if it survives, else null
+function testRide(T, i0, v, sB) {
+  const st = mkState(T, T.cum[i0] + 0.01, v), path = [];
+  for (let k = 0; k < 900; k++) {
+    const ev = step(T, st, 0, 1 / 90);
+    if (ev === 'crash') return null;
+    if (st.att && st.v <= 0) return null;
+    if (!st.att) path.push({ x: st.x, y: st.y });
+    if (st.att && st.s >= sB) return path;
+  }
+  return null;
+}
+
+function idxAt(T, s) {
+  let a = 0, b = T.n - 2;
+  while (a < b) { const m = (a + b + 1) >> 1; if (T.cum[m] <= s) a = m; else b = m - 1; }
+  return a;
+}
+function trackPos(T, s) {
+  s = clamp(s, 0, T.total);
+  const i = idxAt(T, s), u = clamp((s - T.cum[i]) / T.len[i], 0, 1);
+  return { x: T.pts[i].x + (T.pts[i + 1].x - T.pts[i].x) * u, y: T.pts[i].y + (T.pts[i + 1].y - T.pts[i].y) * u,
+           ang: T.pang[i] + wrapA(T.pang[i + 1] - T.pang[i]) * u };
+}
+
+// ---------------------------------------------------------------- physics
+function mkState(T, s, v) {
+  const st = { att: true, i: idxAt(T, s), s, v, x: 0, y: 0, ang: 0, vx: 0, vy: 0, airT: 0 };
+  place(T, st); return st;
+}
+function place(T, st) {
+  const i = st.i, u = clamp((st.s - T.cum[i]) / T.len[i], 0, 1);
+  st.x = T.pts[i].x + (T.pts[i + 1].x - T.pts[i].x) * u;
+  st.y = T.pts[i].y + (T.pts[i + 1].y - T.pts[i].y) * u;
+  st.ang = T.pang[i] + wrapA(T.pang[i + 1] - T.pang[i]) * u;
+}
+function launch(st, x, y, ang, v) {
+  st.att = false; st.x = x; st.y = y; st.vx = v * Math.cos(ang); st.vy = v * Math.sin(ang); st.airT = 0; st.ang = ang;
+  return 'detach';
+}
+
+// inp: 1 drive forward, -1 drive backward (brakes first if rolling forward), 0 coast
+function step(T, st, inp, dt) {
+  if (st.att) {
+    const i = st.i, u = clamp((st.s - T.cum[i]) / T.len[i], 0, 1);
+    const a = T.pang[i] + wrapA(T.pang[i + 1] - T.pang[i]) * u;
+    const tx = Math.cos(a), ty = Math.sin(a);
+    const k = T.kap[i] + (T.kap[i + 1] - T.kap[i]) * u;
+    let v = st.v;
+    let acc = -G * ty - Math.sign(v) * (12 + 0.03 * Math.abs(v));
+    if (inp > 0 && v < VCAP) acc += BOOST;
+    if (inp < 0 && v <= 0 && v > -VREV) acc -= BOOST;
+    v += acc * dt;
+    if (inp < 0 && v > 0) v = Math.max(0, v - BRAKEA * dt);
+    st.v = v;
+    if (v * v * k + G * tx < 0) {            // track can no longer hold the train: it flies
+      place(T, st);
+      return launch(st, st.x - ty * 2, st.y + tx * 2, a, v);
+    }
+    st.s += v * dt;
+    if (st.s <= 0) { st.s = 0; st.v = Math.max(0, st.v); }
+    if (st.s >= T.total) st.s = T.total;
+    while (st.i < T.n - 2 && st.s > T.cum[st.i + 1]) {
+      st.i++;
+      if (T.gap[st.i]) return launch(st, T.pts[st.i].x, T.pts[st.i].y, T.sang[st.i - 1], st.v);
+    }
+    while (st.i > 0 && st.s < T.cum[st.i]) {
+      st.i--;
+      if (T.gap[st.i]) { st.i++; return launch(st, T.pts[st.i].x, T.pts[st.i].y, T.sang[st.i], st.v); }
+    }
+    place(T, st);
+    return null;
+  }
+  // airborne
+  st.vy -= G * dt; st.airT += dt;
+  const x0 = st.x, y0 = st.y, x1 = x0 + st.vx * dt, y1 = y0 + st.vy * dt;
+  if (st.airT > 0.03) {
+    const rx = x1 - x0, ry = y1 - y0, lox = Math.min(x0, x1) - 1, hix = Math.max(x0, x1) + 1;
+    let bt = 2, bj = -1, bu = 0;
+    const j0 = Math.max(0, st.i - 80), j1 = Math.min(T.n - 2, st.i + 700);
+    for (let j = j0; j <= j1; j++) {
+      if (T.gap[j]) continue;
+      const A = T.pts[j], B = T.pts[j + 1];
+      if ((A.x < lox && B.x < lox) || (A.x > hix && B.x > hix)) continue;
+      const qx = B.x - A.x, qy = B.y - A.y, den = rx * qy - ry * qx;
+      if (Math.abs(den) < 1e-9) continue;
+      const t = ((A.x - x0) * qy - (A.y - y0) * qx) / den, uu = ((A.x - x0) * ry - (A.y - y0) * rx) / den;
+      if (t >= 0 && t <= 1 && uu >= 0 && uu <= 1 && t < bt) { bt = t; bj = j; bu = uu; }
+    }
+    if (bj >= 0) {
+      const sx = Math.cos(T.sang[bj]), sy = Math.sin(T.sang[bj]);
+      const vt = st.vx * sx + st.vy * sy, vn = -st.vx * sy + st.vy * sx;
+      st.x = x0 + rx * bt; st.y = y0 + ry * bt;
+      if (vn > 0 || -vn > CRASH_VN) return 'crash';
+      st.att = true; st.i = bj; st.s = T.cum[bj] + bu * T.len[bj]; st.v = vt; place(T, st);
+      return 'land';
+    }
+  }
+  st.x = x1; st.y = y1; st.ang = Math.atan2(st.vy, st.vx);
+  if (st.y < T.groundY) return 'crash';
+  return null;
+}
+
+// what speed the next obstacle wants
+function bandAt(T, s) {
+  if (s >= T.stationS - 420) {
+    const hi = Math.sqrt(2 * BRAKEA * 0.55 * Math.max(0, T.total - 170 - s));
+    return { lo: 0, hi, label: 'STATION', inside: false, station: true };
+  }
+  for (const z of T.zones) {
+    if (s >= z.s0 && s <= z.s1) return { lo: z.lo, hi: z.hi, label: z.label, inside: true };
+    if (s < z.s0 && z.s0 - s < LOOK) return { lo: z.lo, hi: z.hi, label: z.label, inside: false };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- canvas
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let cw = 800, ch = 600, dpr = 1;
+function resize() {
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  cw = window.innerWidth; ch = window.innerHeight;
+  canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------------------------------------------------------------- game state
+let save = { stars: [], best: [] };
+try { const s = JSON.parse(localStorage.getItem(SAVE_KEY)); if (s && Array.isArray(s.stars)) save = s; } catch (e) {}
+if (!Array.isArray(save.best)) save.best = [];
+const persist = () => { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} };
+const unlocked = i => i === 0 || (save.stars[i - 1] || 0) > 0;
+
+let state = 'menu';            // menu | play | crash | done
+let levelIdx = 0, T = null, st = null, hist = [], dist = 0, cars = [];
+let time = 0, coinsGot = 0, airBonus = 0, starsNow = 0, stateT = 0, newBest = false;
+let debris = [], parts = [], popups = [], menuSel = 0, cards = [];
+for (let i = 0; i < LEVELS.length; i++) { menuSel = i; if (!(save.stars[i] > 0)) break; }   // open on the first uncleared ride
+const cam = { x: 0, y: 0 };
+const keys = {};
+let touchInp = 0;
+const trackCache = [];
+const getTrack = i => trackCache[i] || (trackCache[i] = buildTrack(LEVELS[i]));
+
+function startLevel(i) {
+  levelIdx = i; T = getTrack(i);
+  for (const c of T.coins) c.got = false;
+  st = mkState(T, 170, 0);
+  hist = []; dist = st.s;
+  for (let s = 0; s <= st.s; s += 4) { const p = trackPos(T, s); hist.push({ x: p.x, y: p.y, ang: p.ang, d: s }); }
+  time = 0; coinsGot = 0; airBonus = 0; stateT = 0; newBest = false;
+  debris = []; parts = []; popups = [];
+  cam.x = st.x + 200; cam.y = st.y + 60;
+  state = 'play'; audioInit();
+  updateCars();
+}
+
+function updateCars() {
+  cars = [];
+  for (let k = 0; k < NCARS; k++) {
+    const want = dist - k * CAR_GAP;
+    let c = null;
+    for (let j = hist.length - 1; j > 0; j--) {
+      if (hist[j - 1].d <= want) {
+        const a = hist[j - 1], b = hist[j], u = clamp((want - a.d) / Math.max(1e-6, b.d - a.d), 0, 1);
+        c = { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, ang: a.ang + wrapA(b.ang - a.ang) * u };
+        break;
+      }
+    }
+    if (!c) c = hist.length && k > 0 ? { x: hist[0].x, y: hist[0].y, ang: hist[0].ang } : { x: st.x, y: st.y, ang: st.ang };
+    if (k === 0) { c.x = st.x; c.y = st.y; c.ang = st.ang; }
+    cars.push(c);
+  }
+}
+
+function crash() {
+  state = 'crash'; stateT = 0;
+  const bvx = st.att ? st.v * Math.cos(st.ang) : st.vx, bvy = st.att ? st.v * Math.sin(st.ang) : st.vy;
+  debris = cars.map((c, k) => ({ x: c.x - Math.sin(c.ang) * 16, y: c.y + Math.cos(c.ang) * 16, ang: c.ang,
+    vx: bvx * 0.6 + (Math.random() - 0.5) * 260, vy: Math.max(bvy * 0.4, 0) + 180 + Math.random() * 220, spin: (Math.random() - 0.5) * 12, k }));
+  for (let i = 0; i < 46; i++) {
+    const a = Math.random() * 6.283, sp = 80 + Math.random() * 420;
+    parts.push({ x: st.x, y: st.y + 14, vx: Math.cos(a) * sp + bvx * 0.3, vy: Math.sin(a) * sp + 120, life: 0.5 + Math.random() * 0.8,
+      col: ['#ffd23f', '#ff7b2e', '#e2e2e2', '#555'][i % 4], r: 3 + Math.random() * 5 });
+  }
+  sfx('crash');
+}
+
+function finish() {
+  state = 'done'; stateT = 0; st.v = 0;
+  const frac = T.coins.length ? coinsGot / T.coins.length : 1;
+  starsNow = frac >= 0.9 ? 3 : frac >= 0.6 ? 2 : 1;
+  save.stars[levelIdx] = Math.max(save.stars[levelIdx] || 0, starsNow);
+  if (!save.best[levelIdx] || time < save.best[levelIdx]) { save.best[levelIdx] = time; newBest = true; }
+  persist(); sfx('win');
+}
+
+function update(dt) {
+  stateT += dt;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i]; p.life -= dt; p.vy -= G * 0.6 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+  for (let i = popups.length - 1; i >= 0; i--) { popups[i].life -= dt; popups[i].y += 50 * dt; if (popups[i].life <= 0) popups.splice(i, 1); }
+  if (state === 'menu') return;
+  if (state === 'crash') {
+    for (const d of debris) {
+      d.vy -= G * dt; d.x += d.vx * dt; d.y += d.vy * dt; d.ang += d.spin * dt;
+      if (d.y < T.groundY + 14) { d.y = T.groundY + 14; d.vy = Math.abs(d.vy) * 0.3; d.vx *= 0.7; d.spin *= 0.6; if (d.vy < 40) { d.vy = 0; d.spin = 0; d.vx *= 0.9; } }
+    }
+    return;
+  }
+  if (state === 'play') {
+    const inp = (keys.ArrowRight || touchInp > 0) ? 1 : (keys.ArrowLeft || touchInp < 0) ? -1 : 0;
+    st.inp = inp;
+    const wasAir = !st.att, airT = st.airT, px = st.x, py = st.y;
+    const ev = step(T, st, inp, dt);
+    time += dt;
+    dist += st.att && !wasAir ? st.v * dt : Math.hypot(st.x - px, st.y - py);
+    if (ev === 'crash') { updateCars(); crash(); return; }
+    if (ev === 'land') {
+      if (airT > 0.3) { const b = Math.round(airT * 100); airBonus += b; popups.push({ x: st.x, y: st.y + 70, text: 'AIRTIME +' + b, life: 1.2 }); sfx('land'); }
+      dist = st.s; hist = hist.filter(h => false);          // re-seat the cars on the track behind the lead car
+      for (let s = Math.max(0, st.s - 200); s < st.s; s += 4) { const p = trackPos(T, s); if (!T.gap[idxAt(T, s)]) hist.push({ x: p.x, y: p.y, ang: p.ang, d: s }); }
+    }
+    while (hist.length && hist[hist.length - 1].d > dist) hist.pop();
+    const lastH = hist[hist.length - 1];
+    if (!lastH || dist - lastH.d >= 4) hist.push({ x: st.x, y: st.y, ang: st.ang, d: dist });
+    while (hist.length > 2 && hist[1].d < dist - 220) hist.shift();
+    updateCars();
+    // coins
+    for (const c of T.coins) {
+      if (c.got || Math.abs(c.x - st.x) > 220) continue;
+      for (const car of cars) {
+        const cx = car.x - Math.sin(car.ang) * 16, cy = car.y + Math.cos(car.ang) * 16;
+        if ((cx - c.x) ** 2 + (cy - c.y) ** 2 < 44 * 44) { c.got = true; coinsGot++; sfx('coin'); break; }
+      }
+    }
+    // station
+    if (st.att) {
+      if (st.s >= T.total - 14) { if (st.v > 160) { crash(); return; } finish(); }
+      else if (st.s > T.stationS + 90 && Math.abs(st.v) < 14 && inp <= 0) finish();
+    }
+  }
+  const lead = st.att ? st.v * 0.25 : st.vx * 0.2;
+  const a = Math.min(1, dt * 5);
+  cam.x += (st.x + 170 + clamp(lead, -80, 220) - cam.x) * a;
+  cam.y += (st.y + 60 - cam.y) * Math.min(1, dt * 3.5);
+}
+
+// ---------------------------------------------------------------- audio
+let actx = null, muted = false;
+function audioInit() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+  try { const AC = window.AudioContext || window.webkitAudioContext; actx = new AC(); } catch (e) { actx = null; }
+}
+function tone(f, t0, dur, type, vol) {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.value = f; g.gain.setValueAtTime(vol, actx.currentTime + t0);
+  g.gain.exponentialRampToValueAtTime(0.0008, actx.currentTime + t0 + dur);
+  o.connect(g); g.connect(actx.destination); o.start(actx.currentTime + t0); o.stop(actx.currentTime + t0 + dur + 0.02);
+}
+function sfx(kind) {
+  if (!actx || muted) return;
+  try {
+    if (kind === 'coin') { tone(990, 0, 0.08, 'square', 0.04); tone(1480, 0.06, 0.12, 'square', 0.04); }
+    else if (kind === 'land') tone(160, 0, 0.12, 'triangle', 0.08);
+    else if (kind === 'crash') { tone(90, 0, 0.5, 'sawtooth', 0.12); tone(55, 0.05, 0.7, 'square', 0.08); }
+    else if (kind === 'win') [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.11, 0.22, 'triangle', 0.08));
+  } catch (e) {}
+}
+
+// ---------------------------------------------------------------- rendering
+const CAR_COL = ['#e23b3b', '#f0a020', '#2f8fe0'];
+let zoom = 1;
+const SX = x => cw * 0.38 + (x - cam.x) * zoom;
+const SY = y => ch * 0.6 - (y - cam.y) * zoom;
+
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || 'bold') + ' ' + size + 'px system-ui, "Segoe UI", sans-serif';
+  ctx.textAlign = align || 'left';
+  ctx.lineWidth = Math.max(3, size / 7); ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineJoin = 'round';
+  ctx.strokeText(str, x, y); ctx.fillStyle = color || '#fff'; ctx.fillText(str, x, y);
+}
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(14,20,34,0.78)'; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.2)'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+function star(x, y, r, on) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, q = i % 2 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q); }
+  ctx.closePath(); ctx.fillStyle = on ? '#ffd23f' : 'rgba(255,255,255,0.18)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+const fmt = t => (t === undefined || t === null) ? '--' : Math.floor(t / 60) + ':' + (t % 60 < 10 ? '0' : '') + (t % 60).toFixed(1);
+
+function drawSky(scroll) {
+  const g = ctx.createLinearGradient(0, 0, 0, ch);
+  g.addColorStop(0, '#4aa3e8'); g.addColorStop(0.65, '#a8dcf7'); g.addColorStop(1, '#e4f4ea');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, cw, ch);
+  ctx.fillStyle = 'rgba(255,244,190,0.9)'; ctx.beginPath(); ctx.arc(cw * 0.82, ch * 0.16, 44, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  for (let i = 0; i < 7; i++) {
+    const x = ((i * 397 - scroll * 0.06) % (cw + 300) + cw + 300) % (cw + 300) - 150, y = ch * (0.1 + (i * 37 % 23) / 100);
+    for (let k = 0; k < 4; k++) { ctx.beginPath(); ctx.arc(x + k * 26, y + (k % 2) * 9, 24 + (k * 7 % 12), 0, 7); ctx.fill(); }
+  }
+  const layers = [[0.12, 0.62, 70, '#8fbfd9'], [0.25, 0.72, 50, '#6fae8c'], [0.42, 0.82, 34, '#4e9a5b']];
+  for (const [par, base, amp, col] of layers) {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(0, ch);
+    for (let x = 0; x <= cw + 24; x += 24) {
+      const wx = (x + scroll * par) * 0.004 / (par + 0.2);
+      ctx.lineTo(x, ch * base - amp * (Math.sin(wx) * 0.6 + Math.sin(wx * 2.3 + 1.7) * 0.4));
+    }
+    ctx.lineTo(cw, ch); ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawCarAt(x, y, ang, k, armsUp) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
+  ctx.fillStyle = '#20232b';
+  ctx.beginPath(); ctx.arc(-12, 5, 5.5, 0, 7); ctx.arc(12, 5, 5.5, 0, 7); ctx.fill();
+  ctx.fillStyle = CAR_COL[k % CAR_COL.length];
+  ctx.beginPath();
+  if (k === 0) { ctx.moveTo(-21, 8); ctx.lineTo(-21, 26); ctx.lineTo(8, 26); ctx.quadraticCurveTo(26, 24, 27, 8); }
+  else { ctx.moveTo(-21, 8); ctx.lineTo(-21, 26); ctx.lineTo(21, 26); ctx.lineTo(21, 8); }
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.fillRect(-21, 13, k === 0 ? 44 : 42, 3);
+  for (const hx of [-10, 6]) {                           // riders
+    ctx.strokeStyle = '#f3c9a0'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    if (armsUp) { ctx.beginPath(); ctx.moveTo(hx - 3, 30); ctx.lineTo(hx - 7, 44); ctx.moveTo(hx + 3, 30); ctx.lineTo(hx + 7, 44); ctx.stroke(); }
+    ctx.fillStyle = '#f3c9a0'; ctx.beginPath(); ctx.arc(hx, 32, 5.5, 0, 7); ctx.fill();
+    ctx.fillStyle = k % 2 ? '#3a2a1c' : '#7a4a22'; ctx.beginPath(); ctx.arc(hx - 1, 34, 5.5, 0.2, Math.PI - 0.6); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawWorld() {
+  const x0 = cam.x - cw * 0.38 / zoom - 60, x1 = cam.x + cw * 0.62 / zoom + 60;
+  ctx.save();
+  ctx.translate(cw * 0.38, ch * 0.6); ctx.scale(zoom, -zoom); ctx.translate(-cam.x, -cam.y);
+  // ground
+  ctx.fillStyle = '#3f8f3a'; ctx.fillRect(x0, T.groundY - 2000, x1 - x0, 2000);
+  ctx.fillStyle = '#56ab48'; ctx.fillRect(x0, T.groundY - 10, x1 - x0, 10);
+  // supports
+  ctx.strokeStyle = '#8d99a8'; ctx.lineWidth = 4; ctx.beginPath();
+  for (let i = 0; i < T.n; i += 9) {
+    const p = T.pts[i];
+    if (p.x < x0 || p.x > x1 || T.isLoop[i] || (i < T.n - 1 && T.gap[i]) || (i > 0 && T.gap[i - 1])) continue;
+    ctx.moveTo(p.x, p.y - 4); ctx.lineTo(p.x, T.groundY);
+  }
+  ctx.stroke();
+  // stations
+  for (const [sa, sb, col] of [[0, 330, '#c96f3b'], [T.stationS + 60, T.total, '#3b8fc9']]) {
+    const a = trackPos(T, sa), b = trackPos(T, sb);
+    if (b.x < x0 || a.x > x1) continue;
+    ctx.fillStyle = '#d8d2c4'; ctx.fillRect(a.x, a.y - 26, b.x - a.x, 20);
+    ctx.fillStyle = '#9b9488'; ctx.fillRect(a.x, a.y - 30, b.x - a.x, 5);
+    ctx.fillStyle = '#6b6f78';
+    for (let x = a.x + 20; x < b.x; x += 120) ctx.fillRect(x, a.y - 6, 6, 96);
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(a.x - 16, a.y + 88); ctx.lineTo(b.x + 16, a.y + 88); ctx.lineTo(b.x - 6, a.y + 112); ctx.lineTo(a.x + 6, a.y + 112); ctx.closePath(); ctx.fill();
+  }
+  const e = T.pts[T.n - 1];                                         // buffer stop
+  for (let k = 0; k < 4; k++) { ctx.fillStyle = k % 2 ? '#fff' : '#d23a32'; ctx.fillRect(e.x + 2, e.y + k * 11, 14, 11); }
+  // ties + rails
+  ctx.strokeStyle = '#5a4630'; ctx.lineWidth = 3; ctx.beginPath();
+  for (let i = 0; i < T.n; i += 2) {
+    const p = T.pts[i]; if (p.x < x0 || p.x > x1) continue;
+    const a = T.pang[i]; ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + Math.sin(a) * 8, p.y - Math.cos(a) * 8);
+  }
+  ctx.stroke();
+  for (const [w, col, off] of [[7, '#7a1f1f', -2], [3.5, '#e8554a', 0]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = w; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < T.n; i++) {
+      const p = T.pts[i];
+      if (p.x < x0 - 40 || p.x > x1 + 40) { pen = false; continue; }
+      if (pen) ctx.lineTo(p.x, p.y + off); else ctx.moveTo(p.x, p.y + off);
+      pen = !(i < T.n - 1 && T.gap[i]);
+    }
+    ctx.stroke();
+  }
+  // coins
+  const tt = performance.now() / 1000;
+  T.coins.forEach((c, i) => {
+    if (c.got || c.x < x0 || c.x > x1) return;
+    const w = Math.abs(Math.cos(tt * 3 + i)) * 0.75 + 0.25;
+    ctx.fillStyle = '#b8860b'; ctx.beginPath(); ctx.ellipse(c.x, c.y, 11 * w, 11, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffd23f'; ctx.beginPath(); ctx.ellipse(c.x, c.y, 8.5 * w, 8.5, 0, 0, 7); ctx.fill();
+  });
+  // train
+  if (state === 'crash') for (const d of debris) drawCarAt(d.x + Math.sin(d.ang) * 16, d.y - Math.cos(d.ang) * 16, d.ang, d.k, false);
+  else {
+    const up = !st.att || Math.abs(st.v) > 560;
+    ctx.strokeStyle = '#333'; ctx.lineWidth = 3; ctx.beginPath();
+    cars.forEach((c, k) => { const x = c.x - Math.sin(c.ang) * 10, y = c.y + Math.cos(c.ang) * 10; if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+    ctx.stroke();
+    for (let k = cars.length - 1; k >= 0; k--) drawCarAt(cars[k].x, cars[k].y, cars[k].ang, k, up);
+    if (st.inp > 0 && st.att && state === 'play') {
+      const c = cars[cars.length - 1];
+      ctx.fillStyle = 'rgba(255,170,60,0.85)'; ctx.beginPath();
+      ctx.arc(c.x - Math.cos(c.ang) * (30 + Math.random() * 8) - Math.sin(c.ang) * 14, c.y - Math.sin(c.ang) * (30 + Math.random() * 8) + Math.cos(c.ang) * 14, 5 + Math.random() * 4, 0, 7); ctx.fill();
+    }
+  }
+  for (const p of parts) { ctx.globalAlpha = clamp(p.life * 2, 0, 1); ctx.fillStyle = p.col; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // signs (screen space so the text reads the right way up)
+  for (const z of T.zones) {
+    const p = trackPos(T, Math.max(0, z.s0 - 230));
+    if (p.x < x0 || p.x > x1) continue;
+    const sx = SX(p.x), sy = SY(p.y), lines = [];
+    if (z.lo > 0) lines.push(['MIN ' + Math.round(z.lo * KMH), '#5dff8f']);
+    if (z.hi < Infinity) lines.push(['MAX ' + Math.round(z.hi * KMH), '#ff8a7a']);
+    const bh = 30 + lines.length * 19, by = sy - 150 * zoom - bh;
+    ctx.fillStyle = '#6b6f78'; ctx.fillRect(sx - 2.5, by + bh, 5, sy - by - bh);
+    ctx.fillStyle = '#1d2433'; rr(sx - 44, by, 88, bh, 8); ctx.fill();
+    ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 2; ctx.stroke();
+    text(z.label, sx, by + 21, 15, '#ffd23f', 'center');
+    lines.forEach((l, i) => text(l[0], sx, by + 40 + i * 19, 14, l[1], 'center'));
+  }
+  for (const p of popups) { ctx.globalAlpha = clamp(p.life * 2, 0, 1); text(p.text, SX(p.x), SY(p.y), 22, '#ffd23f', 'center', '900'); ctx.globalAlpha = 1; }
+}
+
+function drawHud() {
+  panel(14, 14, 230, 66);
+  text((levelIdx + 1) + '. ' + T.name, 28, 40, 16, '#fff');
+  ctx.fillStyle = '#ffd23f'; ctx.beginPath(); ctx.arc(36, 60, 7, 0, 7); ctx.fill();
+  text(coinsGot + ' / ' + T.coins.length, 50, 66, 16, '#ffd23f');
+  text(fmt(time), 228, 66, 16, '#dfe6ee', 'right');
+
+  // speed gauge with the target band for the next obstacle
+  const gw = Math.min(440, cw - 40), gx = (cw - gw) / 2, gy = ch - 46, VM = 950;
+  const v = st.att ? Math.abs(st.v) : Math.hypot(st.vx, st.vy);
+  const band = state === 'play' ? bandAt(T, st.s) : null;
+  panel(gx - 14, gy - 52, gw + 28, 88);
+  ctx.fillStyle = '#2a3142'; rr(gx, gy, gw, 16, 8); ctx.fill();
+  let colr = '#fff', hint = 'Clear track';
+  if (band && !band.inside) {
+    const a = gx + gw * clamp(band.lo / VM, 0, 1), b = gx + gw * clamp(band.hi / VM, 0, 1);
+    ctx.fillStyle = 'rgba(255,90,70,0.45)'; rr(gx, gy, gw, 16, 8); ctx.fill();
+    ctx.fillStyle = '#3fd16c'; ctx.fillRect(a, gy, Math.max(4, b - a), 16);
+    const okv = v >= band.lo && v <= band.hi;
+    colr = okv ? '#5dff8f' : '#ff8a7a';
+    hint = band.label + ' ahead — ' + (v < band.lo ? 'speed up!' : v > band.hi ? 'slow down!' : 'good speed');
+  } else if (band && band.inside) hint = band.label + ' — hold on!';
+  const nx = gx + gw * clamp(v / VM, 0, 1);
+  ctx.fillStyle = '#fff'; ctx.fillRect(nx - 2.5, gy - 6, 5, 28);
+  ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 1; ctx.strokeRect(nx - 2.5, gy - 6, 5, 28);
+  text(Math.round(v * KMH) + ' km/h', gx, gy - 18, 24, colr, 'left', '900');
+  text(hint, gx + gw, gy - 20, 15, colr, 'right', '600');
+
+  if (state === 'play' && levelIdx === 0 && time < 7) {
+    text('→  move forward      ←  move backward', cw / 2, ch * 0.2, clamp(cw * 0.03, 15, 24), '#fff', 'center');
+    text('Keep the needle in the green band before each obstacle', cw / 2, ch * 0.2 + 30, clamp(cw * 0.022, 12, 17), '#e8f1ff', 'center', '600');
+  }
+  if (state === 'play' && touchOn) { text('BACK', 60, ch - 110, 15, 'rgba(255,255,255,0.7)', 'center'); text('FORWARD', cw - 60, ch - 110, 15, 'rgba(255,255,255,0.7)', 'center'); }
+
+  if (state === 'crash' && stateT > 0.5) {
+    const pw = Math.min(380, cw - 28), px = (cw - pw) / 2, py = ch * 0.3;
+    panel(px, py, pw, 120);
+    text('CRASHED!', cw / 2, py + 50, 34, '#ff8a7a', 'center', '900');
+    text('R / Enter / tap — try again     Esc — levels', cw / 2, py + 92, 15, '#dfe6ee', 'center', '600');
+  }
+  if (state === 'done') {
+    const pw = Math.min(420, cw - 28), px = (cw - pw) / 2, py = Math.max(10, ch * 0.2);
+    panel(px, py, pw, 250);
+    text('RIDE COMPLETE', cw / 2, py + 46, 30, '#5dff8f', 'center', '900');
+    for (let i = 0; i < 3; i++) star(cw / 2 + (i - 1) * 62, py + 96, i === 1 ? 28 : 23, stateT > 0.25 + i * 0.25 && starsNow > i);
+    text('Coins ' + coinsGot + ' / ' + T.coins.length + '      Time ' + fmt(time) + (newBest ? '  (best!)' : ''), cw / 2, py + 156, 17, '#fff', 'center', '600');
+    if (airBonus) text('Airtime bonus ' + airBonus, cw / 2, py + 182, 15, '#ffd23f', 'center', '600');
+    const more = levelIdx < LEVELS.length - 1;
+    text((more ? 'Enter / tap — next ride' : 'All rides complete!') + '     R — replay     Esc — levels', cw / 2, py + 222, 14, '#dfe6ee', 'center', '600');
+  }
+}
+
+const PER = 20;
+let navRects = [];
+function menuGrid() { const cols = cw > 700 ? 5 : 4; return { cols, rows: PER / cols }; }
+function drawMenu() {
+  drawSky(performance.now() / 12);
+  const big = Math.min(cw, ch), { cols, rows } = menuGrid();
+  text('THRILL LINE', cw / 2, ch * 0.13, clamp(big * 0.09, 32, 76), '#ffd23f', 'center', '900');
+  let got = 0; for (const v of save.stars) got += v || 0;
+  text('→ forward   ← backward   R restart   Esc levels        ★ ' + got + ' / ' + LEVELS.length * 3, cw / 2, ch * 0.13 + clamp(big * 0.045, 20, 34), clamp(big * 0.024, 11, 17), '#fff', 'center', '600');
+  const gapPx = 10, cwid = Math.min(176, (cw - 30) / cols - gapPx), chei = Math.min(98, (ch * 0.6) / rows - gapPx);
+  const ox = (cw - cols * (cwid + gapPx) + gapPx) / 2, oy = ch * 0.24;
+  const page = Math.floor(menuSel / PER), pages = Math.ceil(LEVELS.length / PER);
+  cards = [];
+  for (let i = page * PER; i < Math.min(LEVELS.length, page * PER + PER); i++) {
+    const q = i - page * PER, x = ox + (q % cols) * (cwid + gapPx), y = oy + Math.floor(q / cols) * (chei + gapPx), open = unlocked(i);
+    cards.push({ x, y, w: cwid, h: chei, i });
+    ctx.fillStyle = open ? 'rgba(14,20,34,0.8)' : 'rgba(14,20,34,0.45)'; rr(x, y, cwid, chei, 10); ctx.fill();
+    ctx.strokeStyle = i === menuSel ? '#ffd23f' : 'rgba(255,255,255,0.2)'; ctx.lineWidth = i === menuSel ? 3 : 1.5; ctx.stroke();
+    text(String(i + 1), x + 10, y + 24, 18, open ? '#ffd23f' : '#8792a3', 'left', '900');
+    text(open ? LEVELS[i].name : 'Locked', x + cwid / 2, y + chei * 0.56, clamp(cwid * 0.085, 9, 14), open ? '#fff' : '#8792a3', 'center', '600');
+    for (let k = 0; k < 3; k++) star(x + cwid / 2 + (k - 1) * 20, y + chei - 14, 7.5, (save.stars[i] || 0) > k);
+    if (save.best[i]) text(fmt(save.best[i]), x + cwid - 8, y + 22, 11, '#9fb0c3', 'right', '600');
+  }
+  const ny = oy + rows * (chei + gapPx) + 26;
+  navRects = [{ x: cw / 2 - 150, y: ny - 24, w: 60, h: 36, d: -1 }, { x: cw / 2 + 90, y: ny - 24, w: 60, h: 36, d: 1 }];
+  for (const nr of navRects) {
+    const can = nr.d < 0 ? page > 0 : page < pages - 1;
+    ctx.fillStyle = can ? 'rgba(14,20,34,0.8)' : 'rgba(14,20,34,0.3)'; rr(nr.x, nr.y, nr.w, nr.h, 8); ctx.fill();
+    text(nr.d < 0 ? '◀' : '▶', nr.x + nr.w / 2, nr.y + 25, 18, can ? '#ffd23f' : '#8792a3', 'center');
+  }
+  text('Rides ' + (page * PER + 1) + '–' + Math.min(LEVELS.length, page * PER + PER) + '  (page ' + (page + 1) + '/' + pages + ')', cw / 2, ny, 15, '#fff', 'center', '600');
+  text('Arrows + Enter or tap a ride     PageUp / PageDown — change page     M — mute', cw / 2, ch - 12, 12, '#fff', 'center', '600');
+}
+
+function render() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (state === 'menu') { drawMenu(); return; }
+  zoom = clamp(Math.min(ch / 720, cw / 900), 0.45, 1.3);
+  drawSky(cam.x);
+  drawWorld();
+  drawHud();
+}
+
+// ---------------------------------------------------------------- input
+function confirm() {
+  if (state === 'crash' && stateT > 0.5) startLevel(levelIdx);
+  else if (state === 'done' && stateT > 0.6) { if (levelIdx < LEVELS.length - 1) startLevel(levelIdx + 1); else { state = 'menu'; menuSel = levelIdx; } }
+}
+window.addEventListener('keydown', e => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  keys[e.code] = true;
+  if (e.code === 'KeyM') muted = !muted;
+  if (state === 'menu') {
+    const cols = menuGrid().cols;
+    if (e.code === 'PageDown') menuSel = Math.min(LEVELS.length - 1, menuSel + PER);
+    if (e.code === 'PageUp') menuSel = Math.max(0, menuSel - PER);
+    if (e.code === 'ArrowRight') menuSel = Math.min(LEVELS.length - 1, menuSel + 1);
+    if (e.code === 'ArrowLeft') menuSel = Math.max(0, menuSel - 1);
+    if (e.code === 'ArrowDown') menuSel = Math.min(LEVELS.length - 1, menuSel + cols);
+    if (e.code === 'ArrowUp') menuSel = Math.max(0, menuSel - cols);
+    if ((e.code === 'Enter' || e.code === 'Space') && unlocked(menuSel)) { keys[e.code] = false; startLevel(menuSel); }
+    return;
+  }
+  if (e.code === 'Escape') { state = 'menu'; menuSel = levelIdx; return; }
+  if (e.code === 'KeyR') { startLevel(levelIdx); return; }
+  if (e.code === 'Enter' || (e.code === 'Space' && state !== 'play')) confirm();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; touchInp = 0; });
+
+let touchOn = false;
+try { touchOn = ('ontouchstart' in window) || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches === true); } catch (e) {}
+canvas.addEventListener('pointerdown', e => {
+  const x = e.clientX, y = e.clientY;
+  if (state === 'menu') {
+    for (const nr of navRects) if (x >= nr.x && x <= nr.x + nr.w && y >= nr.y && y <= nr.y + nr.h) {
+      const pg = clamp(Math.floor(menuSel / PER) + nr.d, 0, Math.ceil(LEVELS.length / PER) - 1); menuSel = Math.min(LEVELS.length - 1, pg * PER); return;
+    }
+    for (const c of cards) if (x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h) { menuSel = c.i; if (unlocked(c.i)) startLevel(c.i); return; }
+  } else if (state === 'play') touchInp = x < cw / 2 ? -1 : 1;
+  else confirm();
+});
+const release = () => { touchInp = 0; };
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+
+// ---------------------------------------------------------------- main loop
+let last = null, acc = 0;
+function frame(t) {
+  const now = t / 1000;
+  if (last === null) last = now;
+  acc += Math.min(0.05, now - last); last = now;
+  while (acc >= STEP) { update(STEP); acc -= STEP; }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- headless test hook
+window.__coaster = {
+  levels: LEVELS.length,
+  // a driver that only follows the on-screen speed band; aim = where in the band it sits (0..1)
+  drive(li, aim) {
+    startLevel(li);
+    for (let k = 0; k < 240 / STEP && state === 'play'; k++) {
+      const b = bandAt(T, st.s), v = st.v;
+      let target = 430;
+      if (b && b.inside) target = v < 200 ? 430 : null;
+      else if (b && b.station) target = b.hi * 0.8;
+      else if (b) { const hi = Math.min(b.hi, 880), lo = Math.min(Math.max(b.lo, hi * 0.55), hi); target = lo + (hi - lo) * aim; }
+      keys.ArrowRight = target !== null && st.att && v < target - 12;
+      keys.ArrowLeft = target !== null && st.att && v > target + 12 && !keys.ArrowRight;
+      update(STEP);
+    }
+    keys.ArrowRight = keys.ArrowLeft = false;
+    render();
+    const r = { level: T.name, aim, result: state, time: +time.toFixed(1), coins: coinsGot + '/' + T.coins.length, at: Math.round(st.s) + '/' + Math.round(T.total) };
+    state = 'menu';
+    return r;
+  },
+  regen(li, attempt) { LEVELS[li] = genLevel(li + 1, attempt); trackCache[li] = null; },
+  zones(li) { return getTrack(li).zones.map(z => z.label + '@' + Math.round(z.s0) + ' [' + Math.round(z.lo) + ',' + (z.hi === Infinity ? 'inf' : Math.round(z.hi)) + ']').join('  '); },
+};
+})();
+</script>
+</body>
+</html>
